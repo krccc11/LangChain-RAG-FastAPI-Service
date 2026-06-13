@@ -10,6 +10,7 @@ from app.utils.factory import get_chat_model
 from app.utils.prompt_loader import load_prompt
 from app.core.logger_handler import logger
 from app.cache.query_cache import cache_get, cache_set
+from app.core.context_manager import fit_documents, get_token_counter
 
 
 
@@ -161,7 +162,7 @@ class RagService:
         return "fast"
 
     @traceable
-    async def fast_path(self, query: str) -> dict:
+    async def fast_path(self, query: str, history: list = None) -> dict:
         """
         快速路径：检索 → 重排序 → 1 次 LLM 回答。
         跳过 HyDE 和逐文档摘要，适合 80% 的事实类查询。
@@ -194,22 +195,35 @@ class RagService:
         if not reordered:
             return {"documents": [], "summary": "抱歉，我没有找到相关的信息。"}
 
-        # 3. 拼接前 7 篇文档作为上下文，一次 LLM 调用出结果
-        top_docs = reordered[:7]
+        # 3. 根据 token 预算动态截取文档（替代硬编码 top-7）
+        # 计算可用于文档的 token 预算
+        counter = get_token_counter()
+        prompt_overhead = counter.count(self.prompt_text) + counter.count(query)
+        doc_budget = 32768 - prompt_overhead - 1024  # 32K window - prompt - 预留回答
+        doc_budget = max(512, int(doc_budget * 0.90))  # 安全系数 + 下限兜底
+        top_docs = fit_documents(reordered, doc_budget, counter, max_chars_per_doc=1500)
+
+        if not top_docs:
+            return {"documents": [], "summary": "抱歉，我没有找到相关的信息。"}
+
         context = "\n\n---\n\n".join(
             f"[参考资料{i+1}]\n{doc}" for i, doc in enumerate(top_docs)
         )
 
         t1 = time.time()
+        history_context = self._build_history_context(history)
+        prompt_input = {"input": query, "context": context}
+        if history_context:
+            prompt_input["history"] = history_context
         summary = await asyncio.wait_for(
-            self.chain.ainvoke({"input": query, "context": context}),
+            self.chain.ainvoke(prompt_input),
             timeout=30.0,
         )
         logger.info(f"[Fast] LLM 回答完成 ({time.time()-t1:.1f}s), 总耗时 {time.time()-t0:.1f}s")
         return {"documents": reordered, "summary": summary}
 
     @traceable
-    async def thorough_path(self, query: str) -> dict:
+    async def thorough_path(self, query: str, history: list = None) -> dict:
         """
         完整路径（优化版）：双路检索 → 合并去重 → 重排序 → 逐文档摘要 → 合并总结。
         - 路1: HyDE + 原始查询混合检索
@@ -243,21 +257,33 @@ class RagService:
             if not reordered_documents:
                 return {"documents": [], "summary": "抱歉，我没有找到相关的信息。"}
 
-            max_documents = 5
+            # 根据 token 预算动态截取文档（替代硬编码 top-5）
+            # thorough_path 会对每篇文档单独摘要，需要兼顾并行调用数和最终合并上下文
+            counter = get_token_counter()
+            prompt_overhead = counter.count(self.prompt_text) + counter.count(query)
+            doc_budget = 32768 - prompt_overhead - 1024
+            doc_budget = max(512, int(doc_budget * 0.90))
+            # thorough_path 最多并行 10 个摘要调用（兼顾延迟）
+            selected_docs = fit_documents(reordered_documents, doc_budget, counter, max_chars_per_doc=1500)
+            selected_docs = selected_docs[:10]
 
             async def summarize_document(i, doc):
                 logger.info(f"[Thorough] 正在总结第{i}个文档")
                 single_context = f"【参考资料{i}】:{doc}\n"
                 t = time.time()
+                hist_ctx = self._build_history_context(history)
+                prompt_in = {"input": query, "context": single_context}
+                if hist_ctx:
+                    prompt_in["history"] = hist_ctx
                 s = await asyncio.wait_for(
-                    self.chain.ainvoke({"input": query, "context": single_context}),
+                    self.chain.ainvoke(prompt_in),
                     timeout=30.0,
                 )
                 logger.info(f"[Thorough] 第{i}个文档总结耗时: {time.time()-t:.1f}s")
                 return s
 
             tasks = [summarize_document(i, doc)
-                     for i, doc in enumerate(reordered_documents[:max_documents], 1)]
+                     for i, doc in enumerate(selected_docs, 1)]
 
             t0 = time.time()
             individual_summaries = await asyncio.gather(*tasks)
@@ -270,8 +296,12 @@ class RagService:
             for i, s in enumerate(individual_summaries, 1):
                 combined_context += f"【文档{i}摘要】:{s}\n\n"
 
+            hist_ctx = self._build_history_context(history)
+            final_input = {"input": query, "context": combined_context}
+            if hist_ctx:
+                final_input["history"] = hist_ctx
             final_summary = await asyncio.wait_for(
-                self.chain.ainvoke({"input": query, "context": combined_context}),
+                self.chain.ainvoke(final_input),
                 timeout=30.0,
             )
             return {"documents": reordered_documents, "summary": final_summary}
@@ -284,35 +314,50 @@ class RagService:
             return {"documents": [], "summary": "抱歉，处理您的请求时出现了错误。"}
 
     @traceable
-    async def get_documents_and_summary(self, query: str) -> dict:
+    async def get_documents_and_summary(self, query: str, history: list = None) -> dict:
         """
         智能分流入口：根据查询复杂度自动选择 fast/thorough 路径。
         同时检查查询缓存，命中则直接返回。
+        :param history: 可选，[(user_msg, ai_msg), ...] 格式的会话历史
         """
-        # ---- 0. 查询缓存 ----
-        cached = await cache_get(query)
-        if cached is not None:
-            logger.info("[RAG] 缓存命中，直接返回")
-            return {"documents": [], "summary": cached}
+        # ---- 0. 查询缓存（有历史时不缓存，需要结合上下文的回答） ----
+        if not history:
+            cached = await cache_get(query)
+            if cached is not None:
+                logger.info("[RAG] 缓存命中，直接返回")
+                return {"documents": [], "summary": cached}
 
         # ---- 1. 智能分流 ----
         route = self._classify_query(query)
 
         if route == "fast":
-            result = await self.fast_path(query)
+            result = await self.fast_path(query, history)
         else:
-            result = await self.thorough_path(query)
+            result = await self.thorough_path(query, history)
 
-        # ---- 2. 缓存结果 ----
-        if result.get("summary") and "抱歉" not in result["summary"]:
+        # ---- 2. 缓存结果（仅无历史的查询缓存） ----
+        if not history and result.get("summary") and "抱歉" not in result["summary"]:
             await cache_set(query, result["summary"])
 
         return result
 
+    @staticmethod
+    def _build_history_context(history: list) -> str:
+        """将历史对话转为上下文字符串（最近 5 轮，每轮截断 300 字符）"""
+        if not history:
+            return ""
+        recent = history[-5:]
+        lines = ["[对话历史]"]
+        for i, (user_msg, ai_msg) in enumerate(recent, 1):
+            user_short = user_msg[:300] if user_msg else ""
+            ai_short = ai_msg[:300] if ai_msg else ""
+            lines.append(f"第{i}轮 - 用户: {user_short}\n第{i}轮 - 助手: {ai_short}")
+        return "\n".join(lines)
+
     @traceable
-    async def rag_summary(self, query: str) -> str:
-        """RAG 摘要"""
-        result = await self.get_documents_and_summary(query)
+    async def rag_summary(self, query: str, history: list = None) -> str:
+        """RAG 摘要（支持会话历史）"""
+        result = await self.get_documents_and_summary(query, history)
         return result.get("summary", "抱歉，处理您的请求时出现了错误。")
 
 if __name__ == '__main__':

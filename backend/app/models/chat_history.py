@@ -4,6 +4,16 @@ from sqlalchemy.sql import func
 
 Base = declarative_base()
 
+
+class UserMemory(Base):
+    """用户级长期记忆 —— 跨 session 共享"""
+    __tablename__ = "user_memories"
+
+    user_id = Column(String(64), primary_key=True, index=True)
+    memory_content = Column(Text, nullable=False, default="")
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
 

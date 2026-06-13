@@ -11,6 +11,7 @@ class QueryRequest(BaseModel):
 class RAGRequest(BaseModel):
     """RAG检索请求模型"""
     query: str
+    session_id: Optional[str] = None
 
 
 class SessionResponse(BaseModel):

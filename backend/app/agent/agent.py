@@ -6,7 +6,7 @@ from typing import List, Optional, AsyncGenerator
 
 from langchain_classic.agents import AgentExecutor, create_tool_calling_agent
 from langchain_community.chat_models import ChatTongyi
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import BaseTool
 
@@ -14,6 +14,7 @@ from app.agent.agent_middleware import get_middleware
 from app.agent.agent_tools import rag_summary_tools, get_weather_tools, what_time_is_now, get_user_info_tools, \
     reorder_documents_tools, web_search_tool
 from app.core.logger_handler import logger
+from app.core.context_manager import ContextBudget, HistoryCompressor, get_token_counter
 from app.services import session_manager as sm
 from app.utils.prompt_loader import load_prompt
 
@@ -143,6 +144,69 @@ def get_agent_executor():
     return agent_factory.create_agent_executor()
 
 
+async def _extract_and_update_user_memory(user_id: str, session_history: List[tuple]):
+    """
+    后台异步任务：两阶段提取用户长期记忆。
+    阶段一：HistoryCompressor 将旧对话压缩成摘要（滤除临时问答噪声）
+    阶段二：LLM 从摘要中提取关键事实，与已有记忆合并
+    不阻塞主流程，静默失败。
+    """
+    try:
+        if len(session_history) < 5:
+            return  # 对话太短，不值得提取
+
+        # 获取已有记忆
+        existing = await sm.session_manager.get_user_memory(user_id)
+
+        # ---- 阶段一：压缩旧对话 ----
+        # 将 raw history 转为 LangChain 消息
+        msgs: List[BaseMessage] = []
+        for user_msg, ai_msg in session_history:
+            msgs.append(HumanMessage(content=user_msg))
+            msgs.append(AIMessage(content=ai_msg))
+
+        # 用 HistoryCompressor 的 summarize 策略压缩
+        counter = get_token_counter()
+        compressor = HistoryCompressor(counter=counter)
+        summary_llm = agent_factory._create_chat_model()
+        # 给旧对话摘要 3000 token 的预算，足够生成一份结构化的摘要
+        compressed = await compressor.summarize(msgs, available_budget=3000, llm=summary_llm)
+
+        # 提取摘要文本（第一个 SystemMessage 就是旧对话的摘要）
+        summary_text = ""
+        for msg in compressed:
+            if isinstance(msg, SystemMessage) and "[更早的对话摘要]" in (msg.content or ""):
+                summary_text = msg.content.replace("[更早的对话摘要]\n", "")
+                break
+
+        if not summary_text:
+            logger.info(f"【用户记忆提取】无需更新（对话太短，无摘要生成）")
+            return
+
+        # ---- 阶段二：从摘要中提取关键事实 ----
+        extract_prompt = (
+            "从以下对话摘要中提取用户的关键信息（偏好、背景、关注话题、使用习惯等）。"
+            "只提取事实性的、跨会话有价值的信息，排除临时的问答噪声。"
+            "用简洁的要点列出。\n\n"
+        )
+        if existing:
+            extract_prompt += f"已有记忆：\n{existing}\n\n"
+        extract_prompt += f"当前会话摘要：\n{summary_text}\n\n"
+        extract_prompt += "请合并新旧信息，去重，输出更新后的完整记忆（不超过500字）："
+
+        from langchain_core.output_parsers import StrOutputParser
+        from langchain_core.prompts import PromptTemplate
+        chain = PromptTemplate.from_template("{input}") | summary_llm | StrOutputParser()
+        result = await chain.ainvoke({"input": extract_prompt})
+
+        if result and len(result.strip()) > 10:
+            await sm.session_manager.update_user_memory(user_id, result.strip())
+            logger.info(f"【用户记忆提取】user={user_id}, 记忆长度={len(result.strip())}字符")
+
+    except Exception as e:
+        logger.warning(f"【用户记忆提取】失败: {e}")
+
+
 async def get_agent_response(
         query: str,
         history: Optional[List[tuple]] = None,
@@ -164,10 +228,25 @@ async def get_agent_response(
         # 2. 构建聊天历史
         chat_history: List[BaseMessage] = []
         if history:
-            from langchain_core.messages import HumanMessage, AIMessage
             for user_msg, assistant_msg in history:
                 chat_history.append(HumanMessage(content=user_msg))
                 chat_history.append(AIMessage(content=assistant_msg))
+
+        # ---- 上下文预算管理 ----
+        counter = get_token_counter()
+        sys_prompt_tokens = counter.count(agent_factory.default_system_prompt)
+        budget = ContextBudget(
+            model_window=32768,
+            system_prompt_tokens=sys_prompt_tokens,
+            reserved_output=1024,
+            safety_margin=0.90,
+        )
+        available = budget.available()
+        compressor = HistoryCompressor(counter=counter)
+        summary_llm = agent_factory._create_chat_model()
+        chat_history = await compressor.compress(
+            chat_history, available, strategy="summarize", llm=summary_llm,
+        )
 
         # 3. 流式执行
         full_response = []
@@ -232,11 +311,38 @@ async def get_agent_stream_response(
 
         # 构建聊天历史
         chat_history: List[BaseMessage] = []
+
+        # ---- 跨 session 长期记忆 ----
+        user_memory = await sm.session_manager.get_user_memory(user_id)
+        if user_memory:
+            chat_history.insert(0, SystemMessage(content=f"[用户历史记忆]\n{user_memory}"))
+            logger.info(f"【Agent流式响应】加载用户长期记忆: {len(user_memory)}字符")
+
         if history:
-            from langchain_core.messages import HumanMessage, AIMessage
             for user_msg, assistant_msg in history:
                 chat_history.append(HumanMessage(content=user_msg))
                 chat_history.append(AIMessage(content=assistant_msg))
+
+        # ---- 上下文预算管理 ----
+        counter = get_token_counter()
+        sys_prompt_tokens = counter.count(agent_factory.default_system_prompt)
+        budget = ContextBudget(
+            model_window=32768,            # qwen3-max = 32K
+            system_prompt_tokens=sys_prompt_tokens,
+            reserved_output=1024,
+            safety_margin=0.90,
+        )
+        available = budget.available()
+        compressor = HistoryCompressor(counter=counter)
+        # Agent 路径：超出预算的旧消息 → LLM 压缩成摘要保留
+        summary_llm = agent_factory._create_chat_model()
+        chat_history = await compressor.compress(
+            chat_history, available, strategy="summarize", llm=summary_llm,
+        )
+        logger.info(
+            f"【Agent流式响应】上下文管理: 原始={len(history)}轮, "
+            f"压缩后={len(chat_history)//2}轮, 预算={available}tokens"
+        )
 
         # 从工厂获取全新的 Executor 实例
         agent_executor = agent_factory.create_agent_executor(custom_tools=custom_tools, **kwargs)
@@ -283,6 +389,9 @@ async def get_agent_stream_response(
         # 添加到会话历史
         await sm.session_manager.add_message(session_id, user_id, query, response)
         logger.info(f"【Agent流式响应】添加到会话历史成功")
+
+        # 后台异步更新用户长期记忆（不阻塞响应）
+        asyncio.create_task(_extract_and_update_user_memory(user_id, history))
 
         # 发送结束标记
         yield f"data: {json.dumps({'type': 'done', 'session_id': session_id}, ensure_ascii=False)}\n\n"

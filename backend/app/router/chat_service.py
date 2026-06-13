@@ -35,10 +35,20 @@ class ChatService:
 
         return session_id, response, steps
 
-    async def handle_rag_query(self, query: str) -> str:
-        """处理 RAG 查询逻辑"""
+    async def handle_rag_query(self, query: str, session_id: str = None, user_id: str = None) -> str:
+        """处理 RAG 查询逻辑（支持会话历史）"""
+        # 读取会话历史
+        history = []
+        if session_id and user_id:
+            history = await sm.session_manager.get_history(session_id, user_id)
+
         rag_service = RagService()
-        response = await rag_service.rag_summary(query)
+        response = await rag_service.rag_summary(query, history)
+
+        # 写入会话历史
+        if session_id and user_id and response and "抱歉" not in response:
+            await sm.session_manager.add_message(session_id, user_id, query, response)
+
         return response
 
     async def handle_get_session(self, session_id: str, user_id: str) -> List[Tuple[str, str]]:

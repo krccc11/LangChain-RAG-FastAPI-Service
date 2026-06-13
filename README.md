@@ -74,10 +74,19 @@ flowchart TD
         CACHE -->|"L2 精确匹配"| L2["Redis"]
     end
 
+    subgraph 记忆层["记忆层"]
+        E --> AGENT["Agent 路径"]
+        AGENT --> CM["ContextManager<br/>TokenCounter + Budget<br/>+ HistoryCompressor"]
+        CM --> UM["UserMemory<br/>跨 session 长期记忆"]
+        CM --> SESS["MySQL 会话历史"]
+    end
+
     subgraph 存储层["数据存储层"]
         J --> DB_VEC["ChromaDB 向量库"]
         J --> DB_FS["文件系统 (data/)"]
-        F --> DB_MYSQL["MySQL 会话历史"]
+        F --> DB_MYSQL["MySQL (用户/会话/记忆)"]
+        UM --> DB_MYSQL
+        SESS --> DB_MYSQL
     end
 ```
 
@@ -128,6 +137,75 @@ flowchart TD
 - **懒加载设计** ⚡：模型、Redis 全部懒加载 + double-check locking
 - **BM25 模块级缓存** 📦：倒排索引进程生命周期只建一次（首次 ~30s，后续 ~5s）
 - **文档去重** 🔒：MD5 校验避免重复入库
+
+### 记忆架构 🧠
+
+系统设计了**四层记忆**，各司其职：
+
+```
+┌──────────────────────────────────────────────────┐
+│ 第一层：知识记忆 (Knowledge Memory)   ChromaDB    │
+│ "知识库里有什么"                    持久化到磁盘   │
+│ 文档 → 切块 → 向量 → 永久存储                    │
+└──────────────────────────────────────────────────┘
+            ↓ 检索
+┌──────────────────────────────────────────────────┐
+│ 第二层：会话记忆 (Session Memory)     MySQL       │
+│ "这个 session 聊过什么"             ChatSession   │
+│ 每轮对话 user+assistant 全量落库   +ChatMessage   │
+└──────────────────────────────────────────────────┘
+            ↓ 加载 + 压缩
+┌──────────────────────────────────────────────────┐
+│ 第三层：工作记忆 (Working Memory)   上下文管理器   │
+│ "这一轮 LLM 能看到什么"             TokenCounter  │
+│ 全量历史 → 摘要压缩 → 预算控制      +Budget       │
+│ 旧对话摘要 + 最近 3 轮原文          +Compressor   │
+└──────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────┐
+│ 第四层：长期记忆 (Long-term Memory)   MySQL       │
+│ "这个用户是谁"  跨 session 共享     user_memories │
+│ 后台两阶段提取：旧对话→摘要→关键事实→合并写回      │
+│ 新 session 自动注入 SystemMessage                 │
+└──────────────────────────────────────────────────┘
+```
+
+| 层次 | 存哪里 | 生命周期 | 干什么 |
+|------|--------|----------|------|
+| 知识记忆 | ChromaDB | 永久 | 记住知识库文档内容 |
+| 会话记忆 | MySQL `chat_messages` | 永久 | 记住每轮对话原文 |
+| 工作记忆 | 不存（每次重算） | 一次 LLM 调用 | 控制 prompt 不超 token 预算 |
+| 长期记忆 | MySQL `user_memories` | 永久 | **跨 session** 记住用户偏好/背景 |
+
+**工作记忆的摘要策略**：
+
+```
+50 轮对话历史
+  ├── 第 1-47 轮 → LLM 压缩成 200 字摘要 → SystemMessage
+  └── 第 48-50 轮 → 保留原文
+```
+
+**长期记忆的两阶段提取**：
+
+```
+当前 session 历史（比如 50 轮）
+  │
+  ├── 阶段一：HistoryCompressor 压缩
+  │     旧对话 → LLM 摘要（滤除临时问答噪声）
+  │
+  └── 阶段二：LLM 提取关键事实
+        摘要 + 已有 user_memory → 合并去重 → 写回 user_memories
+```
+
+**上下文预算模型**：
+
+| 参数 | 值 | 说明 |
+|------|:--:|------|
+| 模型窗口 | 32768 | qwen3-max 上下文上限 |
+| system prompt | ~500 tokens | 固定开销 |
+| 预留回答 | 1024 tokens | 保证 LLM 能输出完整回答 |
+| 安全系数 | ×0.90 | tiktoken 对中文高估 10%，留余量 |
+| **实际可用** | **~28000 tokens** | 由对话历史和检索文档瓜分 |
 
 ---
 
@@ -347,6 +425,7 @@ docker run -d \
 │   │   │   ├── chroma.yaml          # 向量库 + 切分配置
 │   │   │   └── agent.yaml           # Agent 工具配置
 │   │   ├── core/                    # 基础设施
+│   │   │   ├── context_manager.py   # ★ 上下文预算管理 + 记忆压缩
 │   │   │   ├── logger_handler.py
 │   │   │   ├── rate_limit.py        # 限流中间件
 │   │   │   └── failed_response_register.py

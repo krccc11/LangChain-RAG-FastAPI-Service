@@ -179,6 +179,35 @@ class DatabaseSessionManager:
             ]
 
 
+    async def get_user_memory(self, user_id: str) -> Optional[str]:
+        """获取用户长期记忆（跨 session）"""
+        from app.models.chat_history import UserMemory
+        async with AsyncSessionLocal() as db:
+            result = await db.run_sync(
+                lambda session: session.query(UserMemory).filter(UserMemory.user_id == user_id).first()
+            )
+            if result and result.memory_content:
+                logger.info(f"【用户记忆】命中 user={user_id}，记忆长度={len(result.memory_content)}字符")
+                return result.memory_content
+            return None
+
+    async def update_user_memory(self, user_id: str, memory_content: str):
+        """更新用户长期记忆（upsert）"""
+        from app.models.chat_history import UserMemory
+        async with AsyncSessionLocal() as db:
+            existing = await db.run_sync(
+                lambda session: session.query(UserMemory).filter(UserMemory.user_id == user_id).first()
+            )
+            if existing:
+                existing.memory_content = memory_content
+                logger.info(f"【用户记忆】已更新 user={user_id}")
+            else:
+                new_memory = UserMemory(user_id=user_id, memory_content=memory_content)
+                db.add(new_memory)
+                logger.info(f"【用户记忆】已创建 user={user_id}")
+            await db.commit()
+
+
 # 全局数据库会话管理器实例
 database_session_manager = None
 

@@ -41,10 +41,13 @@ async def query_stream(
 async def query_rag(
         request: RAGRequest,
         router_service: ChatService = Depends(get_router_service),
+        user_id: str = Depends(get_current_user_id),
         _: None = Depends(rate_limit(limit=15, window=60))
 ):
-    """RAG检索"""
-    response = await router_service.handle_rag_query(request.query)
+    """RAG检索（支持会话历史）"""
+    response = await router_service.handle_rag_query(
+        request.query, request.session_id, user_id
+    )
     return success_response(data=RAGResponse(response=response))
 
 
