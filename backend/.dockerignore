@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments (由 uv sync 在镜像内重建)
+.venv/
+venv/
+env/
+
+# 知识库数据 & 向量库（通过 volume 挂载）
+data/
+chromadb/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# 环境变量（通过 --env-file 传入）
+.env
+.env.*
+
+# 测试 & 评测
+tests/
+eval/
+
+# Git
+.git/
+.gitignore
+
+# OS
+Thumbs.db
+.DS_Store
+
+# 临时文件
+*.tmp
+*.log
